@@ -10,15 +10,20 @@ jobs:
   build:
     name: Build iOS Tweak
     runs-on: macos-15-intel
-    
+
     steps:
     - name: Checkout
       uses: actions/checkout@v4
 
     - name: Install dependencies
       run: |
-        brew install ldid xz
-      timeout-minutes: 10
+        mkdir -p "$HOME/.local/bin"
+        curl -fsSL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 -o "$HOME/.local/bin/ldid"
+        chmod +x "$HOME/.local/bin/ldid"
+        echo "$HOME/.local/bin" >> $GITHUB_PATH
+        "$HOME/.local/bin/ldid" 2>&1 | head -n 3 || true
+        xz --version | head -n 1
+      timeout-minutes: 5
 
     - name: Install Theos
       run: |
