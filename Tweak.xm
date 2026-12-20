@@ -1,16 +1,84 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <objc/runtime.h>
+#import <sys/stat.h>
 #import <substrate.h>
 #import "MediaManager.h"
 
 // ============================================================================
-// MARK: - 全局状态
+// MARK: - 公共跨沙盒路径与全局状态
 // ============================================================================
 
+static NSString *const kVCamVideoPath = @"/tmp/vcam_active.mp4";
+static NSString *const kVCamConfigPath = @"/tmp/vcam_config.plist";
+
 static BOOL g_vcamEnabled = NO;
+static CFAbsoluteTime g_lastConfigCheck = 0;
+static double g_loadedVideoUpdatedAt = 0;
 static UIWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
+
+static NSMutableDictionary<NSString *, NSValue *> *g_origDelegateIMPs = nil;
+static NSMutableSet<NSString *> *g_hookedDelegateClasses = nil;
+
+static void updateFloatButtonAppearance(void) {
+    if (!g_floatButton) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_floatButton.backgroundColor = g_vcamEnabled
+            ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
+            : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
+    });
+}
+
+static void saveVCamConfig(BOOL enabled, NSString *videoPath) {
+    NSString *path = videoPath ?: kVCamVideoPath;
+    double now = [[NSDate date] timeIntervalSince1970];
+    NSDictionary *cfg = @{
+        @"enabled": @(enabled),
+        @"videoPath": path,
+        @"updatedAt": @(now),
+    };
+    if ([cfg writeToFile:kVCamConfigPath atomically:YES]) {
+        chmod([kVCamConfigPath UTF8String], 0666);
+    }
+    g_vcamEnabled = enabled;
+    g_lastConfigCheck = CFAbsoluteTimeGetCurrent();
+    updateFloatButtonAppearance();
+}
+
+static void syncVCamStateFromConfig(BOOL force) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!force && (now - g_lastConfigCheck) < 0.5) {
+        return;
+    }
+    g_lastConfigCheck = now;
+
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:kVCamConfigPath];
+    if (!cfg) return;
+
+    BOOL enabled = [cfg[@"enabled"] boolValue];
+    NSString *videoPath = cfg[@"videoPath"];
+    if (!videoPath || videoPath.length == 0) {
+        videoPath = kVCamVideoPath;
+    }
+    double updatedAt = [cfg[@"updatedAt"] doubleValue];
+
+    g_vcamEnabled = enabled;
+    if (enabled && [[NSFileManager defaultManager] fileExistsAtPath:videoPath]) {
+        MediaManager *mgr = [MediaManager sharedManager];
+        if (![mgr hasLoadedMedia] || ![mgr.currentPath isEqualToString:videoPath] ||
+            (updatedAt > 0 && updatedAt != g_loadedVideoUpdatedAt)) {
+            g_loadedVideoUpdatedAt = updatedAt;
+            [mgr loadMediaFromURL:[NSURL fileURLWithPath:videoPath]];
+        }
+        if (!mgr.isRunning) {
+            [mgr start];
+        }
+    } else if (!enabled) {
+        [[MediaManager sharedManager] stop];
+    }
+}
 
 // ============================================================================
 // MARK: - 悬浮按钮 UI
@@ -22,7 +90,6 @@ static UIButton *g_floatButton = nil;
 
 @implementation VCamFloatButton
 @end
-
 
 @interface VCamOverlayWindow : UIWindow
 @end
@@ -56,10 +123,12 @@ static void handleTapGesture(UITapGestureRecognizer *gesture);
 
 static void setupFloatButton() {
     if (g_floatButton) return;
-    
+
+    syncVCamStateFromConfig(YES);
+
     CGFloat btnSize = 50;
     CGRect screen = [UIScreen mainScreen].bounds;
-    
+
     g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
     g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 15, 100, btnSize, btnSize);
     g_floatButton.layer.cornerRadius = btnSize / 2.0;
@@ -67,26 +136,26 @@ static void setupFloatButton() {
     g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
     g_floatButton.layer.shadowOpacity = 0.3;
     g_floatButton.layer.shadowRadius = 4;
-    g_floatButton.backgroundColor = g_vcamEnabled 
+    g_floatButton.backgroundColor = g_vcamEnabled
         ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
         : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
-    
+
     [g_floatButton setTitle:@"📷" forState:UIControlStateNormal];
     g_floatButton.titleLabel.font = [UIFont systemFontOfSize:24];
-    
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] 
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:g_floatButton action:@selector(handlePan:)];
     [g_floatButton addGestureRecognizer:pan];
-    
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] 
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:g_floatButton action:@selector(handleTap:)];
     [g_floatButton addGestureRecognizer:tap];
-    
+
     g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:screen];
     g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
     g_overlayWindow.hidden = NO;
     g_overlayWindow.backgroundColor = [UIColor clearColor];
-    
+
     UIViewController *rootVC = [[UIViewController alloc] init];
     VCamPassThroughView *rootView = [[VCamPassThroughView alloc] initWithFrame:screen];
     rootView.backgroundColor = [UIColor clearColor];
@@ -94,11 +163,10 @@ static void setupFloatButton() {
     rootVC.view = rootView;
     [rootVC.view addSubview:g_floatButton];
     g_overlayWindow.rootViewController = rootVC;
-    
-    // Register selectors on the button class
-    class_addMethod([g_floatButton class], @selector(handlePan:), 
+
+    class_addMethod([g_floatButton class], @selector(handlePan:),
                     (IMP)handlePanGesture, "v@:@");
-    class_addMethod([g_floatButton class], @selector(handleTap:), 
+    class_addMethod([g_floatButton class], @selector(handleTap:),
                     (IMP)handleTapGesture, "v@:@");
 }
 
@@ -107,7 +175,7 @@ static void handlePanGesture(UIPanGestureRecognizer *gesture) {
     CGPoint translation = [gesture translationInView:btn.superview];
     btn.center = CGPointMake(btn.center.x + translation.x, btn.center.y + translation.y);
     [gesture setTranslation:CGPointZero inView:btn.superview];
-    
+
     if (gesture.state == UIGestureRecognizerStateEnded) {
         CGRect screen = [UIScreen mainScreen].bounds;
         CGFloat x = btn.center.x < screen.size.width / 2 ? 35 : screen.size.width - 35;
@@ -140,23 +208,29 @@ static UIViewController *findTopViewController(void) {
 
 @implementation VCamImagePickerControllerDelegate
 
-- (void)imagePickerController:(UIImagePickerController *)picker 
+- (void)imagePickerController:(UIImagePickerController *)picker
         didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
     [picker dismissViewControllerAnimated:YES completion:nil];
-    
+
     NSURL *url = info[UIImagePickerControllerMediaURL];
     if (!url) return;
-    
-    NSURL *tempURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() 
-        stringByAppendingPathComponent:@"vcam_input.mp4"]];
-    [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
-    [[NSFileManager defaultManager] copyItemAtURL:url toURL:tempURL error:nil];
-    
-    [[MediaManager sharedManager] loadMediaFromURL:tempURL];
-    g_vcamEnabled = YES;
-    [[MediaManager sharedManager] start];
-    if (g_floatButton) {
-        g_floatButton.backgroundColor = [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9];
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *destURL = [NSURL fileURLWithPath:kVCamVideoPath];
+    [fm removeItemAtURL:destURL error:nil];
+
+    NSError *copyError = nil;
+    if ([fm copyItemAtURL:url toURL:destURL error:&copyError]) {
+        chmod([kVCamVideoPath UTF8String], 0666);
+        g_loadedVideoUpdatedAt = 0;
+        [[MediaManager sharedManager] loadMediaFromURL:destURL];
+        [[MediaManager sharedManager] start];
+        saveVCamConfig(YES, kVCamVideoPath);
+    } else {
+        // Fallback: load directly from picker URL in current process
+        [[MediaManager sharedManager] loadMediaFromURL:url];
+        [[MediaManager sharedManager] start];
+        saveVCamConfig(YES, url.path);
     }
 }
 
@@ -169,17 +243,20 @@ static UIViewController *findTopViewController(void) {
 static VCamImagePickerControllerDelegate *g_pickerDelegate = nil;
 
 static void handleTapGesture(UITapGestureRecognizer *gesture) {
+    syncVCamStateFromConfig(YES);
+    updateFloatButtonAppearance();
+
     UIViewController *topVC = findTopViewController();
     if (!topVC) return;
-    
-    UIAlertController *alert = [UIAlertController 
-        alertControllerWithTitle:@"VCam" 
+
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"VCam"
         message:g_vcamEnabled ? @"虚拟相机已启用" : @"虚拟相机已关闭"
         preferredStyle:UIAlertControllerStyleActionSheet];
-    
-    [alert addAction:[UIAlertAction actionWithTitle:@"选择视频" 
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"选择视频"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        
+
         if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeSavedPhotosAlbum]) {
             return;
         }
@@ -189,77 +266,121 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
         picker.delegate = g_pickerDelegate;
         [topVC presentViewController:picker animated:YES completion:nil];
     }]];
-    
-    [alert addAction:[UIAlertAction actionWithTitle:g_vcamEnabled ? @"关闭虚拟相机" : @"开启虚拟相机" 
+
+    [alert addAction:[UIAlertAction actionWithTitle:g_vcamEnabled ? @"关闭虚拟相机" : @"开启虚拟相机"
         style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        g_vcamEnabled = !g_vcamEnabled;
-        if (g_floatButton) {
-            g_floatButton.backgroundColor = g_vcamEnabled 
-                ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
-                : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
-        }
-        if (g_vcamEnabled) {
+        BOOL newState = !g_vcamEnabled;
+        saveVCamConfig(newState, kVCamVideoPath);
+        if (newState) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:kVCamVideoPath]) {
+                [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:kVCamVideoPath]];
+            }
             [[MediaManager sharedManager] start];
         } else {
             [[MediaManager sharedManager] stop];
         }
     }]];
-    
+
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    
+
     if (alert.popoverPresentationController) {
         alert.popoverPresentationController.sourceView = gesture.view;
         alert.popoverPresentationController.sourceRect = gesture.view.bounds;
     }
-    
+
     [topVC presentViewController:alert animated:YES completion:nil];
 }
 
 // ============================================================================
-// MARK: - Hook AVCaptureSession / Video Output
+// MARK: - 动态 Hook AVCaptureVideoDataOutputSampleBufferDelegate
 // ============================================================================
+
+typedef void (*VCamDidOutputIMP)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
+
+static VCamDidOutputIMP vcam_findOrigIMP(Class cls) {
+    while (cls) {
+        NSValue *val = g_origDelegateIMPs[NSStringFromClass(cls)];
+        if (val) {
+            return (VCamDidOutputIMP)[val pointerValue];
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+static void vcam_didOutputSampleBuffer(id self,
+                                       SEL _cmd,
+                                       AVCaptureOutput *output,
+                                       CMSampleBufferRef sampleBuffer,
+                                       AVCaptureConnection *connection) {
+    VCamDidOutputIMP origIMP = vcam_findOrigIMP([self class]);
+    if (!origIMP) return;
+
+    syncVCamStateFromConfig(NO);
+
+    if (g_vcamEnabled) {
+        MediaManager *mgr = [MediaManager sharedManager];
+        if (![mgr hasLoadedMedia] && [[NSFileManager defaultManager] fileExistsAtPath:kVCamVideoPath]) {
+            [mgr loadMediaFromURL:[NSURL fileURLWithPath:kVCamVideoPath]];
+        }
+        if ([mgr hasLoadedMedia]) {
+            CMSampleBufferRef fakeFrame = [mgr nextVideoFrameMatchingSampleBuffer:sampleBuffer];
+            if (fakeFrame) {
+                origIMP(self, _cmd, output, fakeFrame, connection);
+                CFRelease(fakeFrame);
+                return;
+            }
+        }
+    }
+
+    origIMP(self, _cmd, output, sampleBuffer, connection);
+}
+
+static Class vcam_findDefiningClass(Class cls, SEL sel) {
+    while (cls) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        BOOL found = NO;
+        for (unsigned int i = 0; i < count; i++) {
+            if (method_getName(methods[i]) == sel) {
+                found = YES;
+                break;
+            }
+        }
+        if (methods) free(methods);
+        if (found) return cls;
+        cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
+static void vcam_hookSampleBufferDelegate(id delegate) {
+    if (!delegate) return;
+    SEL sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+    Class ownerCls = vcam_findDefiningClass([delegate class], sel);
+    if (!ownerCls) return;
+
+    NSString *clsName = NSStringFromClass(ownerCls);
+    @synchronized (g_hookedDelegateClasses) {
+        if ([g_hookedDelegateClasses containsObject:clsName]) {
+            return;
+        }
+        [g_hookedDelegateClasses addObject:clsName];
+
+        IMP origIMP = NULL;
+        MSHookMessageEx(ownerCls, sel, (IMP)vcam_didOutputSampleBuffer, &origIMP);
+        if (origIMP) {
+            g_origDelegateIMPs[clsName] = [NSValue valueWithPointer:(void *)origIMP];
+        }
+    }
+}
 
 %group VCamHooks
 
-%hook AVCaptureSession
-- (void)startRunning { %orig; }
-- (void)stopRunning { %orig; }
-%end
-
 %hook AVCaptureVideoDataOutput
-- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate 
+- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate
                           queue:(dispatch_queue_t)queue {
-    %orig;
-}
-%end
-
-// Intercept frame delegate callback -> substitute with fake frames
-%hook NSObject
-- (void)captureOutput:(AVCaptureOutput *)output 
-    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer 
-           fromConnection:(AVCaptureConnection *)connection {
-    
-    if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
-        CMSampleBufferRef fakeFrame = [[MediaManager sharedManager] nextVideoFrame];
-        if (fakeFrame) {
-            %orig(output, fakeFrame, connection);
-            CFRelease(fakeFrame);
-            return;
-        }
-    }
-    %orig;
-}
-%end
-
-%hook AVCapturePhotoOutput
-- (void)capturePhotoWithSettings:(AVCapturePhotoSettings *)settings 
-                        delegate:(id<AVCapturePhotoCaptureDelegate>)delegate {
-    %orig;
-}
-%end
-
-%hook AVCaptureVideoPreviewLayer
-- (void)setSession:(AVCaptureSession *)session {
+    vcam_hookSampleBufferDelegate(delegate);
     %orig;
 }
 %end
@@ -272,14 +393,18 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 
 %ctor {
     @autoreleasepool {
+        g_origDelegateIMPs = [NSMutableDictionary dictionary];
+        g_hookedDelegateClasses = [NSMutableSet set];
         g_pickerDelegate = [[VCamImagePickerControllerDelegate alloc] init];
-        
+
+        syncVCamStateFromConfig(YES);
+
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
         if (![bundleID isEqualToString:@"com.apple.springboard"]) {
             %init(VCamHooks);
         }
-        
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), 
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
                 @autoreleasepool {
                     setupFloatButton();
