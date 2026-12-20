@@ -13,10 +13,12 @@ typedef NS_ENUM(NSInteger, VCamMode) {
 
 @property (nonatomic, assign) VCamMode mode;
 @property (nonatomic, strong, nullable) AVAsset *currentAsset;
+@property (nonatomic, copy, nullable) NSString *currentPath;
 @property (nonatomic, strong, nullable) AVAssetReader *videoReader;
 @property (nonatomic, strong, nullable) AVAssetReader *audioReader;
 @property (nonatomic, strong, nullable) AVAssetReaderTrackOutput *videoOutput;
 @property (nonatomic, strong, nullable) AVAssetReaderTrackOutput *audioOutput;
+@property (nonatomic, assign) OSType currentPixelFormat;
 @property (nonatomic, assign) CGSize videoSize;
 @property (nonatomic, assign) CMTime videoDuration;
 @property (nonatomic, assign) BOOL loopPlayback;
@@ -25,9 +27,12 @@ typedef NS_ENUM(NSInteger, VCamMode) {
 + (nonnull instancetype)sharedManager;
 
 - (void)loadMediaFromURL:(nonnull NSURL *)url;
+- (BOOL)hasLoadedMedia;
 - (void)resetReaders;
+- (void)resetReadersWithPixelFormat:(OSType)pixelFormat;
 
 - (nullable CMSampleBufferRef)nextVideoFrame CF_RETURNS_RETAINED;
+- (nullable CMSampleBufferRef)nextVideoFrameMatchingSampleBuffer:(nullable CMSampleBufferRef)originalBuffer CF_RETURNS_RETAINED;
 - (nullable CMSampleBufferRef)nextAudioFrame CF_RETURNS_RETAINED;
 - (nullable CMSampleBufferRef)generateBlackFrameWithSize:(CGSize)size
                                          presentationTime:(CMTime)pts CF_RETURNS_RETAINED;
