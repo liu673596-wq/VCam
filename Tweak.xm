@@ -121,53 +121,109 @@ static void setupFloatButton(void);
 static void handlePanGesture(UIPanGestureRecognizer *gesture);
 static void handleTapGesture(UITapGestureRecognizer *gesture);
 
+static UIWindowScene *findActiveWindowScene(void) {
+    UIWindowScene *fallback = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)s;
+            if (ws.activationState == UISceneActivationStateForegroundActive) {
+                return ws;
+            }
+            if (!fallback && ws.activationState == UISceneActivationStateForegroundInactive) {
+                fallback = ws;
+            }
+        }
+        if (!fallback) {
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    fallback = (UIWindowScene *)s;
+                    break;
+                }
+            }
+        }
+    }
+    return fallback;
+}
+
 static void setupFloatButton() {
-    if (g_floatButton) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        syncVCamStateFromConfig(YES);
 
-    syncVCamStateFromConfig(YES);
+        UIWindowScene *activeScene = findActiveWindowScene();
+        CGRect bounds = [UIScreen mainScreen].bounds;
+        if (@available(iOS 13.0, *)) {
+            if (activeScene) {
+                bounds = activeScene.coordinateSpace.bounds;
+            }
+        }
 
-    CGFloat btnSize = 50;
-    CGRect screen = [UIScreen mainScreen].bounds;
+        if (g_overlayWindow && g_floatButton) {
+            if (@available(iOS 13.0, *)) {
+                if (activeScene && g_overlayWindow.windowScene != activeScene) {
+                    g_overlayWindow.windowScene = activeScene;
+                }
+            }
+            if (g_overlayWindow.hidden) {
+                g_overlayWindow.hidden = NO;
+            }
+            g_overlayWindow.frame = bounds;
+            updateFloatButtonAppearance();
+            return;
+        }
 
-    g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
-    g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 15, 100, btnSize, btnSize);
-    g_floatButton.layer.cornerRadius = btnSize / 2.0;
-    g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
-    g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
-    g_floatButton.layer.shadowOpacity = 0.3;
-    g_floatButton.layer.shadowRadius = 4;
-    g_floatButton.backgroundColor = g_vcamEnabled
-        ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
-        : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
+        CGFloat btnSize = 50;
+        g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
+        g_floatButton.frame = CGRectMake(bounds.size.width - btnSize - 15, 100, btnSize, btnSize);
+        g_floatButton.layer.cornerRadius = btnSize / 2.0;
+        g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
+        g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
+        g_floatButton.layer.shadowOpacity = 0.3;
+        g_floatButton.layer.shadowRadius = 4;
+        g_floatButton.backgroundColor = g_vcamEnabled
+            ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
+            : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
 
-    [g_floatButton setTitle:@"📷" forState:UIControlStateNormal];
-    g_floatButton.titleLabel.font = [UIFont systemFontOfSize:24];
+        [g_floatButton setTitle:@"📷" forState:UIControlStateNormal];
+        g_floatButton.titleLabel.font = [UIFont systemFontOfSize:24];
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
-        initWithTarget:g_floatButton action:@selector(handlePan:)];
-    [g_floatButton addGestureRecognizer:pan];
+        class_addMethod([g_floatButton class], @selector(handlePan:),
+                        (IMP)handlePanGesture, "v@:@");
+        class_addMethod([g_floatButton class], @selector(handleTap:),
+                        (IMP)handleTapGesture, "v@:@");
 
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-        initWithTarget:g_floatButton action:@selector(handleTap:)];
-    [g_floatButton addGestureRecognizer:tap];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:g_floatButton action:@selector(handlePan:)];
+        [g_floatButton addGestureRecognizer:pan];
 
-    g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:screen];
-    g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
-    g_overlayWindow.hidden = NO;
-    g_overlayWindow.backgroundColor = [UIColor clearColor];
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:g_floatButton action:@selector(handleTap:)];
+        [g_floatButton addGestureRecognizer:tap];
 
-    UIViewController *rootVC = [[UIViewController alloc] init];
-    VCamPassThroughView *rootView = [[VCamPassThroughView alloc] initWithFrame:screen];
-    rootView.backgroundColor = [UIColor clearColor];
-    rootView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    rootVC.view = rootView;
-    [rootVC.view addSubview:g_floatButton];
-    g_overlayWindow.rootViewController = rootVC;
+        if (@available(iOS 13.0, *)) {
+            if (activeScene) {
+                g_overlayWindow = [[VCamOverlayWindow alloc] initWithWindowScene:activeScene];
+                g_overlayWindow.frame = bounds;
+            } else {
+                g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:bounds];
+            }
+        } else {
+            g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:bounds];
+        }
 
-    class_addMethod([g_floatButton class], @selector(handlePan:),
-                    (IMP)handlePanGesture, "v@:@");
-    class_addMethod([g_floatButton class], @selector(handleTap:),
-                    (IMP)handleTapGesture, "v@:@");
+        g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+        g_overlayWindow.backgroundColor = [UIColor clearColor];
+        g_overlayWindow.userInteractionEnabled = YES;
+
+        UIViewController *rootVC = [[UIViewController alloc] init];
+        VCamPassThroughView *rootView = [[VCamPassThroughView alloc] initWithFrame:bounds];
+        rootView.backgroundColor = [UIColor clearColor];
+        rootView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        rootVC.view = rootView;
+        [rootVC.view addSubview:g_floatButton];
+        g_overlayWindow.rootViewController = rootVC;
+        g_overlayWindow.hidden = NO;
+    });
 }
 
 static void handlePanGesture(UIPanGestureRecognizer *gesture) {
@@ -177,8 +233,8 @@ static void handlePanGesture(UIPanGestureRecognizer *gesture) {
     [gesture setTranslation:CGPointZero inView:btn.superview];
 
     if (gesture.state == UIGestureRecognizerStateEnded) {
-        CGRect screen = [UIScreen mainScreen].bounds;
-        CGFloat x = btn.center.x < screen.size.width / 2 ? 35 : screen.size.width - 35;
+        CGRect bounds = btn.superview ? btn.superview.bounds : [UIScreen mainScreen].bounds;
+        CGFloat x = btn.center.x < bounds.size.width / 2 ? 35 : bounds.size.width - 35;
         [UIView animateWithDuration:0.2 animations:^{
             btn.center = CGPointMake(x, btn.center.y);
         }];
@@ -187,13 +243,33 @@ static void handlePanGesture(UIPanGestureRecognizer *gesture) {
 
 static UIViewController *findTopViewController(void) {
     UIViewController *topVC = nil;
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            for (UIWindow *w in scene.windows) {
-                if (w.isKeyWindow) {
+    UIWindowScene *activeScene = findActiveWindowScene();
+    if (@available(iOS 13.0, *)) {
+        if (activeScene) {
+            for (UIWindow *w in activeScene.windows) {
+                if (w == g_overlayWindow) continue;
+                if (w.isKeyWindow && w.rootViewController) {
                     topVC = w.rootViewController;
                     break;
                 }
+            }
+            if (!topVC) {
+                for (UIWindow *w in activeScene.windows) {
+                    if (w == g_overlayWindow) continue;
+                    if (!w.hidden && w.rootViewController) {
+                        topVC = w.rootViewController;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!topVC) {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (w == g_overlayWindow) continue;
+            if (!w.hidden && w.rootViewController) {
+                topVC = w.rootViewController;
+                break;
             }
         }
     }
@@ -227,7 +303,6 @@ static UIViewController *findTopViewController(void) {
         [[MediaManager sharedManager] start];
         saveVCamConfig(YES, kVCamVideoPath);
     } else {
-        // Fallback: load directly from picker URL in current process
         [[MediaManager sharedManager] loadMediaFromURL:url];
         [[MediaManager sharedManager] start];
         saveVCamConfig(YES, url.path);
@@ -404,11 +479,30 @@ static void vcam_hookSampleBufferDelegate(id delegate) {
             %init(VCamHooks);
         }
 
+        if (@available(iOS 13.0, *)) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *note) {
+                setupFloatButton();
+            }];
+        }
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            setupFloatButton();
+        }];
+
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    setupFloatButton();
-                }
+                setupFloatButton();
+            });
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                setupFloatButton();
             });
     }
 }
