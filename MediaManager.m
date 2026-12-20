@@ -1,5 +1,8 @@
 #import "MediaManager.h"
 #import <CoreImage/CoreImage.h>
+#import <errno.h>
+#import <string.h>
+#import <unistd.h>
 
 @interface MediaManager ()
 @property (nonatomic, assign) CMTime startTime;
@@ -51,11 +54,25 @@ static OSType vcam_normalizePixelFormat(OSType fmt) {
 - (void)loadMediaFromURL:(NSURL *)url {
     if (!url) return;
     @synchronized (self) {
+        const char *cpath = url.path.UTF8String;
+        if (!cpath || access(cpath, R_OK) != 0) {
+            NSLog(@"[VCam-Inject] loadMediaFromURL access R_OK failed path=%@ errno=%d (%s)",
+                  url.path, errno, strerror(errno));
+            return;
+        }
+
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-        if (!asset) return;
+        if (!asset) {
+            NSLog(@"[VCam-Inject] loadMediaFromURL AVURLAsset nil path=%@", url.path);
+            return;
+        }
 
         NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (tracks.count == 0) return;
+        if (tracks.count == 0) {
+            NSLog(@"[VCam-Inject] loadMediaFromURL no video tracks path=%@ playable=%d",
+                  url.path, asset.playable);
+            return;
+        }
 
         self.currentAsset = asset;
         self.currentPath = url.path;
@@ -70,6 +87,8 @@ static OSType vcam_normalizePixelFormat(OSType fmt) {
         }
 
         self.mode = VCamModeVideo;
+        NSLog(@"[VCam-Inject] loadMediaFromURL ok path=%@ size=%.0fx%.0f",
+              url.path, self.videoSize.width, self.videoSize.height);
         [self resetReadersWithPixelFormat:self.currentPixelFormat];
     }
 }
@@ -100,7 +119,11 @@ static OSType vcam_normalizePixelFormat(OSType fmt) {
 
         NSError *error = nil;
         AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:self.currentAsset error:&error];
-        if (!reader || error) return;
+        if (!reader || error) {
+            NSLog(@"[VCam-Inject] AVAssetReader init failed domain=%@ code=%ld desc=%@",
+                  error.domain, (long)error.code, error.localizedDescription);
+            return;
+        }
 
         NSArray<AVAssetTrack *> *videoTracks = [self.currentAsset tracksWithMediaType:AVMediaTypeVideo];
         if (videoTracks.count > 0) {
@@ -116,6 +139,9 @@ static OSType vcam_normalizePixelFormat(OSType fmt) {
                 if ([reader startReading]) {
                     self.videoReader = reader;
                     self.videoOutput = output;
+                } else {
+                    NSLog(@"[VCam-Inject] AVAssetReader startReading failed status=%ld err=%@",
+                          (long)reader.status, reader.error);
                 }
             }
         }
@@ -174,6 +200,15 @@ static OSType vcam_normalizePixelFormat(OSType fmt) {
         if (!self.videoOutput) return NULL;
 
         CMSampleBufferRef sample = [self.videoOutput copyNextSampleBuffer];
+        if (!sample && self.videoReader.status == AVAssetReaderStatusFailed) {
+            static CFAbsoluteTime lastFailLog = 0;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - lastFailLog > 3.0) {
+                lastFailLog = now;
+                NSLog(@"[VCam-Inject] copyNextSampleBuffer failed status=%ld err=%@",
+                      (long)self.videoReader.status, self.videoReader.error);
+            }
+        }
         if (!sample && self.loopPlayback) {
             [self resetReadersWithPixelFormat:desiredFmt];
             if (self.videoOutput) {
