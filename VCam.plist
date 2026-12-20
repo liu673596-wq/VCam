@@ -4,9 +4,15 @@
 <dict>
     <key>Filter</key>
     <dict>
+        <key>Mode</key>
+        <string>Any</string>
         <key>Bundles</key>
         <array>
             <string>com.apple.UIKit</string>
+        </array>
+        <key>Classes</key>
+        <array>
+            <string>AVCaptureSession</string>
         </array>
     </dict>
 </dict>
