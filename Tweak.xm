@@ -3,6 +3,9 @@
 #import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
 #import <sys/stat.h>
+#import <errno.h>
+#import <string.h>
+#import <unistd.h>
 #import <substrate.h>
 #import "MediaManager.h"
 
@@ -10,13 +13,17 @@
 // MARK: - 公共跨沙盒路径与全局状态
 // ============================================================================
 
-static NSString *const kVCamVideoPath = @"/tmp/vcam_active.mp4";
-static NSString *const kVCamConfigPath = @"/tmp/vcam_config.plist";
-static NSString *const kVCamLogPath = @"/tmp/vcam_debug.log";
+static NSString *const kVCamVideoPath = @"/var/mobile/Media/DCIM/vcam_active.mp4";
+static NSString *const kVCamConfigPath = @"/var/mobile/Media/DCIM/vcam_config.plist";
+static NSString *const kVCamFallbackVideoPath = @"/tmp/vcam_active.mp4";
+static NSString *const kVCamFallbackConfigPath = @"/tmp/vcam_config.plist";
 
 static BOOL g_vcamEnabled = NO;
 static CFAbsoluteTime g_lastConfigCheck = 0;
 static double g_loadedVideoUpdatedAt = 0;
+static NSString *g_activeVideoPath = nil;
+static BOOL g_loggedMissingPrimaryCfg = NO;
+static BOOL g_loggedMissingFallbackCfg = NO;
 static UIWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
 
@@ -25,6 +32,10 @@ static NSMutableSet<NSString *> *g_hookedDelegateClasses = nil;
 static NSHashTable *g_previewLayers = nil;
 static NSString *g_lastLogMsg = nil;
 static CFAbsoluteTime g_lastFrameLogTime = 0;
+
+static NSString *vcam_bundleID(void) {
+    return [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
+}
 
 static void vcam_log(NSString *fmt, ...) {
     va_list args;
@@ -36,25 +47,7 @@ static void vcam_log(NSString *fmt, ...) {
         return;
     }
     g_lastLogMsg = msg;
-
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-    NSString *line = [NSString stringWithFormat:@"[%.1f][%@] %@\n",
-                      [[NSDate date] timeIntervalSince1970], bundleID, msg];
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (!data) return;
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:kVCamLogPath]) {
-        [data writeToFile:kVCamLogPath atomically:NO];
-        chmod([kVCamLogPath UTF8String], 0666);
-    } else {
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kVCamLogPath];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        }
-    }
+    NSLog(@"[VCam-Inject][%@] %@", vcam_bundleID(), msg);
 }
 
 static void updateAllPreviewLayers(void);
@@ -68,23 +61,112 @@ static void updateFloatButtonAppearance(void) {
     });
 }
 
+static BOOL vcam_writeConfigDict(NSDictionary *cfg, NSString *targetPath) {
+    NSError *plistErr = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:cfg
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:&plistErr];
+    if (!data || plistErr) {
+        NSLog(@"[VCam-Inject][%@] serialize config failed domain=%@ code=%ld desc=%@",
+              vcam_bundleID(), plistErr.domain, (long)plistErr.code, plistErr.localizedDescription);
+        return NO;
+    }
+
+    NSError *writeErr = nil;
+    errno = 0;
+    BOOL ok = [data writeToFile:targetPath options:NSDataWritingAtomic error:&writeErr];
+    if (ok) {
+        chmod([targetPath UTF8String], 0666);
+        return YES;
+    } else {
+        int savedErrno = errno;
+        NSLog(@"[VCam-Inject][%@] write config to %@ failed domain=%@ code=%ld errno=%d (%s) desc=%@",
+              vcam_bundleID(), targetPath, writeErr.domain, (long)writeErr.code,
+              savedErrno, strerror(savedErrno), writeErr.localizedDescription);
+        return NO;
+    }
+}
+
 static void saveVCamConfig(BOOL enabled, NSString *videoPath) {
-    NSString *path = videoPath ?: kVCamVideoPath;
+    NSString *path = videoPath ?: (g_activeVideoPath ?: kVCamVideoPath);
     double now = [[NSDate date] timeIntervalSince1970];
     NSDictionary *cfg = @{
         @"enabled": @(enabled),
         @"videoPath": path,
         @"updatedAt": @(now),
     };
-    if ([cfg writeToFile:kVCamConfigPath atomically:YES]) {
-        chmod([kVCamConfigPath UTF8String], 0666);
-    }
+
+    vcam_writeConfigDict(cfg, kVCamConfigPath);
+    vcam_writeConfigDict(cfg, kVCamFallbackConfigPath);
+
     g_vcamEnabled = enabled;
+    g_activeVideoPath = path;
     g_loadedVideoUpdatedAt = now;
     g_lastConfigCheck = CFAbsoluteTimeGetCurrent();
     vcam_log(@"saveConfig enabled=%d path=%@", enabled, path);
     updateFloatButtonAppearance();
     updateAllPreviewLayers();
+}
+
+static NSDictionary *vcam_readConfigDict(NSString *path, BOOL *loggedMissingFlag) {
+    NSError *readErr = nil;
+    errno = 0;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&readErr];
+    if (!data || readErr) {
+        int savedErrno = errno;
+        BOOL isNotFound = (readErr.code == NSFileReadNoSuchFileError || savedErrno == ENOENT);
+        if (!isNotFound) {
+            NSLog(@"[VCam-Inject][%@] read config %@ failed domain=%@ code=%ld errno=%d (%s) desc=%@",
+                  vcam_bundleID(), path, readErr.domain, (long)readErr.code,
+                  savedErrno, strerror(savedErrno), readErr.localizedDescription);
+        } else if (loggedMissingFlag && !(*loggedMissingFlag)) {
+            *loggedMissingFlag = YES;
+            NSLog(@"[VCam-Inject][%@] read config %@ not found domain=%@ code=%ld errno=%d (%s)",
+                  vcam_bundleID(), path, readErr.domain, (long)readErr.code,
+                  savedErrno, strerror(savedErrno));
+        }
+        return nil;
+    }
+
+    NSError *plistErr = nil;
+    id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                       options:NSPropertyListImmutable
+                                                        format:NULL
+                                                         error:&plistErr];
+    if (![obj isKindOfClass:[NSDictionary class]] || plistErr) {
+        NSLog(@"[VCam-Inject][%@] parse config %@ failed domain=%@ code=%ld desc=%@",
+              vcam_bundleID(), path, plistErr.domain, (long)plistErr.code, plistErr.localizedDescription);
+        return nil;
+    }
+    return (NSDictionary *)obj;
+}
+
+static NSString *vcam_resolveReadableVideoPath(NSString *preferredPath) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (preferredPath && preferredPath.length > 0) {
+        [candidates addObject:preferredPath];
+    }
+    if (![candidates containsObject:kVCamVideoPath]) {
+        [candidates addObject:kVCamVideoPath];
+    }
+    if (![candidates containsObject:kVCamFallbackVideoPath]) {
+        [candidates addObject:kVCamFallbackVideoPath];
+    }
+
+    for (NSString *cand in candidates) {
+        errno = 0;
+        if (access([cand UTF8String], R_OK) == 0) {
+            return cand;
+        } else {
+            int savedErrno = errno;
+            if (savedErrno != ENOENT) {
+                NSLog(@"[VCam-Inject][%@] video path unreadable %@ errno=%d (%s)",
+                      vcam_bundleID(), cand, savedErrno, strerror(savedErrno));
+            }
+        }
+    }
+    return nil;
 }
 
 static void syncVCamStateFromConfig(BOOL force) {
@@ -94,36 +176,48 @@ static void syncVCamStateFromConfig(BOOL force) {
     }
     g_lastConfigCheck = now;
 
-    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:kVCamConfigPath];
+    NSDictionary *cfg = vcam_readConfigDict(kVCamConfigPath, &g_loggedMissingPrimaryCfg);
+    if (!cfg) {
+        cfg = vcam_readConfigDict(kVCamFallbackConfigPath, &g_loggedMissingFallbackCfg);
+    }
     if (!cfg) return;
 
     BOOL prevEnabled = g_vcamEnabled;
     double prevUpdated = g_loadedVideoUpdatedAt;
+    NSString *prevPath = g_activeVideoPath;
 
     BOOL enabled = [cfg[@"enabled"] boolValue];
-    NSString *videoPath = cfg[@"videoPath"];
-    if (!videoPath || videoPath.length == 0) {
-        videoPath = kVCamVideoPath;
+    NSString *cfgVideoPath = cfg[@"videoPath"];
+    if (!cfgVideoPath || cfgVideoPath.length == 0) {
+        cfgVideoPath = kVCamVideoPath;
     }
     double updatedAt = [cfg[@"updatedAt"] doubleValue];
 
     g_vcamEnabled = enabled;
-    if (enabled && [[NSFileManager defaultManager] fileExistsAtPath:videoPath]) {
-        MediaManager *mgr = [MediaManager sharedManager];
-        if (![mgr hasLoadedMedia] || ![mgr.currentPath isEqualToString:videoPath] ||
-            (updatedAt > 0 && updatedAt != g_loadedVideoUpdatedAt)) {
-            g_loadedVideoUpdatedAt = updatedAt;
-            [mgr loadMediaFromURL:[NSURL fileURLWithPath:videoPath]];
-            vcam_log(@"loaded video %@ hasLoaded=%d", videoPath, [mgr hasLoadedMedia]);
+    if (enabled) {
+        NSString *readablePath = vcam_resolveReadableVideoPath(cfgVideoPath);
+        if (readablePath) {
+            g_activeVideoPath = readablePath;
+            MediaManager *mgr = [MediaManager sharedManager];
+            if (![mgr hasLoadedMedia] || ![mgr.currentPath isEqualToString:readablePath] ||
+                (updatedAt > 0 && updatedAt != g_loadedVideoUpdatedAt)) {
+                g_loadedVideoUpdatedAt = updatedAt;
+                [mgr loadMediaFromURL:[NSURL fileURLWithPath:readablePath]];
+                vcam_log(@"loaded video %@ hasLoaded=%d", readablePath, [mgr hasLoadedMedia]);
+            }
+            if (!mgr.isRunning) {
+                [mgr start];
+            }
+        } else {
+            vcam_log(@"enabled=1 but no readable video found (preferred=%@)", cfgVideoPath);
         }
-        if (!mgr.isRunning) {
-            [mgr start];
-        }
-    } else if (!enabled) {
+    } else {
         [[MediaManager sharedManager] stop];
     }
 
-    if (prevEnabled != g_vcamEnabled || prevUpdated != g_loadedVideoUpdatedAt) {
+    if (prevEnabled != g_vcamEnabled ||
+        prevUpdated != g_loadedVideoUpdatedAt ||
+        (prevPath != g_activeVideoPath && ![prevPath isEqualToString:g_activeVideoPath])) {
         updateFloatButtonAppearance();
         updateAllPreviewLayers();
     }
@@ -137,12 +231,15 @@ static const void *kVCamPlayerLayerKey = &kVCamPlayerLayerKey;
 static const void *kVCamPlayerKey = &kVCamPlayerKey;
 static const void *kVCamLooperKey = &kVCamLooperKey;
 static const void *kVCamPlayerVersionKey = &kVCamPlayerVersionKey;
+static const void *kVCamPlayerPathKey = &kVCamPlayerPathKey;
 
 static void syncSinglePreviewLayer(AVCaptureVideoPreviewLayer *layer) {
     if (!layer) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         AVPlayerLayer *pLayer = objc_getAssociatedObject(layer, kVCamPlayerLayerKey);
-        BOOL shouldShow = g_vcamEnabled && [[NSFileManager defaultManager] fileExistsAtPath:kVCamVideoPath];
+        NSString *videoPath = g_activeVideoPath ?: vcam_resolveReadableVideoPath(kVCamVideoPath);
+        BOOL readable = (videoPath && access([videoPath UTF8String], R_OK) == 0);
+        BOOL shouldShow = g_vcamEnabled && readable;
 
         if (!shouldShow) {
             if (pLayer) {
@@ -155,7 +252,11 @@ static void syncSinglePreviewLayer(AVCaptureVideoPreviewLayer *layer) {
 
         double currentVer = g_loadedVideoUpdatedAt;
         NSNumber *savedVer = objc_getAssociatedObject(layer, kVCamPlayerVersionKey);
-        BOOL needReload = (!pLayer || !savedVer || fabs([savedVer doubleValue] - currentVer) > 0.001);
+        NSString *savedPath = objc_getAssociatedObject(layer, kVCamPlayerPathKey);
+        BOOL needReload = (!pLayer ||
+                           !savedVer ||
+                           fabs([savedVer doubleValue] - currentVer) > 0.001 ||
+                           ![savedPath isEqualToString:videoPath]);
 
         if (needReload) {
             if (pLayer) {
@@ -164,7 +265,7 @@ static void syncSinglePreviewLayer(AVCaptureVideoPreviewLayer *layer) {
             AVQueuePlayer *oldPlayer = objc_getAssociatedObject(layer, kVCamPlayerKey);
             if (oldPlayer) [oldPlayer pause];
 
-            NSURL *videoURL = [NSURL fileURLWithPath:kVCamVideoPath];
+            NSURL *videoURL = [NSURL fileURLWithPath:videoPath];
             AVPlayerItem *item = [AVPlayerItem playerItemWithURL:videoURL];
             AVQueuePlayer *player = [AVQueuePlayer queuePlayerWithItems:@[]];
             player.muted = YES;
@@ -181,9 +282,11 @@ static void syncSinglePreviewLayer(AVCaptureVideoPreviewLayer *layer) {
             objc_setAssociatedObject(layer, kVCamPlayerKey, player, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(layer, kVCamLooperKey, looper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(layer, kVCamPlayerVersionKey, @(currentVer), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(layer, kVCamPlayerPathKey, videoPath, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
             [player play];
-            vcam_log(@"previewLayer attached bounds=%.0fx%.0f", layer.bounds.size.width, layer.bounds.size.height);
+            vcam_log(@"previewLayer attached path=%@ bounds=%.0fx%.0f",
+                     videoPath, layer.bounds.size.width, layer.bounds.size.height);
         } else {
             pLayer.frame = layer.bounds;
             pLayer.videoGravity = layer.videoGravity ?: AVLayerVideoGravityResizeAspectFill;
@@ -419,21 +522,47 @@ static UIViewController *findTopViewController(void) {
     if (!url) return;
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *destURL = [NSURL fileURLWithPath:kVCamVideoPath];
-    [fm removeItemAtURL:destURL error:nil];
+    NSURL *primaryURL = [NSURL fileURLWithPath:kVCamVideoPath];
+    NSURL *fallbackURL = [NSURL fileURLWithPath:kVCamFallbackVideoPath];
 
+    NSString *chosenPath = nil;
+    [fm removeItemAtURL:primaryURL error:nil];
     NSError *copyError = nil;
-    if ([fm copyItemAtURL:url toURL:destURL error:&copyError]) {
+    errno = 0;
+    if ([fm copyItemAtURL:url toURL:primaryURL error:&copyError]) {
         chmod([kVCamVideoPath UTF8String], 0666);
-        [[MediaManager sharedManager] loadMediaFromURL:destURL];
-        [[MediaManager sharedManager] start];
-        saveVCamConfig(YES, kVCamVideoPath);
+        chosenPath = kVCamVideoPath;
+
+        // 顺手镜像一份到 /tmp 备用路径
+        [fm removeItemAtURL:fallbackURL error:nil];
+        if ([fm copyItemAtURL:primaryURL toURL:fallbackURL error:nil]) {
+            chmod([kVCamFallbackVideoPath UTF8String], 0666);
+        }
     } else {
-        vcam_log(@"copy video failed: %@", copyError.localizedDescription);
-        [[MediaManager sharedManager] loadMediaFromURL:url];
-        [[MediaManager sharedManager] start];
-        saveVCamConfig(YES, url.path);
+        int savedErrno = errno;
+        NSLog(@"[VCam-Inject][%@] copy video to %@ failed domain=%@ code=%ld errno=%d (%s) desc=%@",
+              vcam_bundleID(), kVCamVideoPath, copyError.domain, (long)copyError.code,
+              savedErrno, strerror(savedErrno), copyError.localizedDescription);
+
+        [fm removeItemAtURL:fallbackURL error:nil];
+        NSError *fbErr = nil;
+        errno = 0;
+        if ([fm copyItemAtURL:url toURL:fallbackURL error:&fbErr]) {
+            chmod([kVCamFallbackVideoPath UTF8String], 0666);
+            chosenPath = kVCamFallbackVideoPath;
+        } else {
+            int fbErrno = errno;
+            NSLog(@"[VCam-Inject][%@] copy video to fallback %@ failed domain=%@ code=%ld errno=%d (%s) desc=%@",
+                  vcam_bundleID(), kVCamFallbackVideoPath, fbErr.domain, (long)fbErr.code,
+                  fbErrno, strerror(fbErrno), fbErr.localizedDescription);
+            chosenPath = url.path;
+        }
     }
+
+    g_activeVideoPath = chosenPath;
+    [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:chosenPath]];
+    [[MediaManager sharedManager] start];
+    saveVCamConfig(YES, chosenPath);
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
@@ -472,13 +601,15 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
     [alert addAction:[UIAlertAction actionWithTitle:g_vcamEnabled ? @"关闭虚拟相机" : @"开启虚拟相机"
         style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         BOOL newState = !g_vcamEnabled;
-        if (newState && [[NSFileManager defaultManager] fileExistsAtPath:kVCamVideoPath]) {
-            [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:kVCamVideoPath]];
+        NSString *targetPath = g_activeVideoPath ?: vcam_resolveReadableVideoPath(kVCamVideoPath);
+        if (newState && targetPath) {
+            g_activeVideoPath = targetPath;
+            [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:targetPath]];
             [[MediaManager sharedManager] start];
         } else if (!newState) {
             [[MediaManager sharedManager] stop];
         }
-        saveVCamConfig(newState, kVCamVideoPath);
+        saveVCamConfig(newState, targetPath ?: kVCamVideoPath);
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -521,8 +652,10 @@ static void vcam_didOutputSampleBuffer(id self,
     BOOL replaced = NO;
     if (g_vcamEnabled) {
         MediaManager *mgr = [MediaManager sharedManager];
-        if (![mgr hasLoadedMedia] && [[NSFileManager defaultManager] fileExistsAtPath:kVCamVideoPath]) {
-            [mgr loadMediaFromURL:[NSURL fileURLWithPath:kVCamVideoPath]];
+        NSString *videoPath = g_activeVideoPath ?: vcam_resolveReadableVideoPath(kVCamVideoPath);
+        if (![mgr hasLoadedMedia] && videoPath) {
+            g_activeVideoPath = videoPath;
+            [mgr loadMediaFromURL:[NSURL fileURLWithPath:videoPath]];
         }
         if ([mgr hasLoadedMedia]) {
             CMSampleBufferRef fakeFrame = [mgr nextVideoFrameMatchingSampleBuffer:sampleBuffer];
@@ -537,7 +670,8 @@ static void vcam_didOutputSampleBuffer(id self,
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - g_lastFrameLogTime > 3.0) {
         g_lastFrameLogTime = now;
-        vcam_log(@"didOutput cls=%@ enabled=%d replaced=%d", NSStringFromClass([self class]), g_vcamEnabled, replaced);
+        vcam_log(@"didOutput cls=%@ enabled=%d replaced=%d path=%@",
+                 NSStringFromClass([self class]), g_vcamEnabled, replaced, g_activeVideoPath ?: @"(nil)");
     }
 
     if (!replaced) {
@@ -627,6 +761,9 @@ static void vcam_hookSampleBufferDelegate(id delegate) {
 
 %ctor {
     @autoreleasepool {
+        NSString *bundleID = vcam_bundleID();
+        NSLog(@"[VCam-Inject][%@] ctor loaded pid=%d", bundleID, getpid());
+
         g_origDelegateIMPs = [NSMutableDictionary dictionary];
         g_hookedDelegateClasses = [NSMutableSet set];
         g_previewLayers = [NSHashTable weakObjectsHashTable];
@@ -634,7 +771,6 @@ static void vcam_hookSampleBufferDelegate(id delegate) {
 
         syncVCamStateFromConfig(YES);
 
-        NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
         if (![bundleID isEqualToString:@"com.apple.springboard"]) {
             %init(VCamHooks);
         }
