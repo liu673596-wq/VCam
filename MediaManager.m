@@ -2,7 +2,6 @@
 #import <CoreImage/CoreImage.h>
 
 @interface MediaManager ()
-@property (nonatomic, strong) dispatch_queue_t decodeQueue;
 @property (nonatomic, assign) CMTime startTime;
 @property (nonatomic, assign) int64_t frameIndex;
 @end
@@ -24,70 +23,107 @@
         _mode = VCamModeBlack;
         _loopPlayback = YES;
         _isRunning = NO;
+        _currentPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
         _videoSize = CGSizeMake(1920, 1080);
-        _decodeQueue = dispatch_queue_create("com.vcam.decode", DISPATCH_QUEUE_SERIAL);
         _startTime = kCMTimeZero;
         _frameIndex = 0;
     }
     return self;
 }
 
+static OSType vcam_normalizePixelFormat(OSType fmt) {
+    if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        fmt == kCVPixelFormatType_32BGRA) {
+        return fmt;
+    }
+    return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+}
+
 #pragma mark - Media Loading
 
+- (BOOL)hasLoadedMedia {
+    @synchronized (self) {
+        return (self.currentAsset != nil && self.mode == VCamModeVideo);
+    }
+}
+
 - (void)loadMediaFromURL:(NSURL *)url {
-    dispatch_async(_decodeQueue, ^{
-        AVAsset *asset = [AVAsset assetWithURL:url];
+    if (!url) return;
+    @synchronized (self) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         if (!asset) return;
-        
-        self.currentAsset = asset;
-        self.videoDuration = asset.duration;
-        
-        // Get video dimensions
+
         NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (tracks.count > 0) {
-            AVAssetTrack *track = tracks.firstObject;
-            CGSize size = track.naturalSize;
-            CGAffineTransform t = track.preferredTransform;
-            size = CGSizeApplyAffineTransform(size, t);
-            size.width = fabs(size.width);
-            size.height = fabs(size.height);
-            if (size.width > 0 && size.height > 0) {
-                self.videoSize = size;
-            }
+        if (tracks.count == 0) return;
+
+        self.currentAsset = asset;
+        self.currentPath = url.path;
+        self.videoDuration = asset.duration;
+
+        AVAssetTrack *track = tracks.firstObject;
+        CGSize size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+        size.width = fabs(size.width);
+        size.height = fabs(size.height);
+        if (size.width > 0 && size.height > 0) {
+            self.videoSize = size;
         }
-        
-        [self resetReaders];
+
         self.mode = VCamModeVideo;
-    });
+        [self resetReadersWithPixelFormat:self.currentPixelFormat];
+    }
 }
 
 - (void)resetReaders {
-    NSError *error = nil;
-    
-    // --- Video Reader ---
-    if (self.currentAsset) {
-        self.videoReader = [AVAssetReader assetReaderWithAsset:self.currentAsset error:&error];
-        
+    @synchronized (self) {
+        [self resetReadersWithPixelFormat:self.currentPixelFormat];
+    }
+}
+
+- (void)resetReadersWithPixelFormat:(OSType)pixelFormat {
+    @synchronized (self) {
+        OSType targetFmt = vcam_normalizePixelFormat(pixelFormat);
+        self.currentPixelFormat = targetFmt;
+
+        if (self.videoReader) {
+            [self.videoReader cancelReading];
+            self.videoReader = nil;
+            self.videoOutput = nil;
+        }
+        if (self.audioReader) {
+            [self.audioReader cancelReading];
+            self.audioReader = nil;
+            self.audioOutput = nil;
+        }
+
+        if (!self.currentAsset) return;
+
+        NSError *error = nil;
+        AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:self.currentAsset error:&error];
+        if (!reader || error) return;
+
         NSArray<AVAssetTrack *> *videoTracks = [self.currentAsset tracksWithMediaType:AVMediaTypeVideo];
         if (videoTracks.count > 0) {
             NSDictionary *settings = @{
-                (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                (NSString *)kCVPixelBufferPixelFormatTypeKey: @(targetFmt),
+                (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
             };
-            self.videoOutput = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTracks.firstObject
-                                                                          outputSettings:settings];
-            self.videoOutput.alwaysCopiesSampleData = NO;
-            [self.videoReader addOutput:self.videoOutput];
+            AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTracks.firstObject
+                                                                                          outputSettings:settings];
+            output.alwaysCopiesSampleData = NO;
+            if ([reader canAddOutput:output]) {
+                [reader addOutput:output];
+                if ([reader startReading]) {
+                    self.videoReader = reader;
+                    self.videoOutput = output;
+                }
+            }
         }
-        
-        [self.videoReader startReading];
-    }
-    
-    // --- Audio Reader ---
-    if (self.currentAsset) {
-        self.audioReader = [AVAssetReader assetReaderWithAsset:self.currentAsset error:&error];
-        
+
+        NSError *audioError = nil;
+        AVAssetReader *aReader = [AVAssetReader assetReaderWithAsset:self.currentAsset error:&audioError];
         NSArray<AVAssetTrack *> *audioTracks = [self.currentAsset tracksWithMediaType:AVMediaTypeAudio];
-        if (audioTracks.count > 0) {
+        if (aReader && !audioError && audioTracks.count > 0) {
             NSDictionary *settings = @{
                 AVFormatIDKey: @(kAudioFormatLinearPCM),
                 AVSampleRateKey: @(44100),
@@ -96,62 +132,103 @@
                 AVLinearPCMIsFloatKey: @(NO),
                 AVLinearPCMIsBigEndianKey: @(NO),
             };
-            self.audioOutput = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTracks.firstObject
-                                                                          outputSettings:settings];
-            self.audioOutput.alwaysCopiesSampleData = NO;
-            [self.audioReader addOutput:self.audioOutput];
+            AVAssetReaderTrackOutput *aOutput = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTracks.firstObject
+                                                                                           outputSettings:settings];
+            aOutput.alwaysCopiesSampleData = NO;
+            if ([aReader canAddOutput:aOutput]) {
+                [aReader addOutput:aOutput];
+                if ([aReader startReading]) {
+                    self.audioReader = aReader;
+                    self.audioOutput = aOutput;
+                }
+            }
         }
-        
-        [self.audioReader startReading];
     }
 }
 
 #pragma mark - Frame Generation
 
 - (CMSampleBufferRef)nextVideoFrame {
-    if (self.mode != VCamModeVideo || !self.videoOutput) {
-        CMTime pts = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
-        return [self generateBlackFrameWithSize:self.videoSize presentationTime:pts];
-    }
-    
-    CMSampleBufferRef sample = [self.videoOutput copyNextSampleBuffer];
-    
-    // Handle end-of-stream: loop
-    if (!sample) {
-        if (self.loopPlayback) {
-            [self resetReaders];
-            sample = [self.videoOutput copyNextSampleBuffer];
+    return [self nextVideoFrameMatchingSampleBuffer:NULL];
+}
+
+- (CMSampleBufferRef)nextVideoFrameMatchingSampleBuffer:(CMSampleBufferRef)originalBuffer {
+    @synchronized (self) {
+        if (self.mode != VCamModeVideo || !self.currentAsset) {
+            return NULL;
         }
-        if (!sample) {
-            CMTime pts = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
-            return [self generateBlackFrameWithSize:self.videoSize presentationTime:pts];
+
+        OSType desiredFmt = self.currentPixelFormat;
+        if (originalBuffer) {
+            CVImageBufferRef origPB = CMSampleBufferGetImageBuffer(originalBuffer);
+            if (origPB) {
+                desiredFmt = vcam_normalizePixelFormat(CVPixelBufferGetPixelFormatType(origPB));
+            }
         }
+
+        if (!self.videoOutput || desiredFmt != self.currentPixelFormat ||
+            self.videoReader.status != AVAssetReaderStatusReading) {
+            [self resetReadersWithPixelFormat:desiredFmt];
+        }
+
+        if (!self.videoOutput) return NULL;
+
+        CMSampleBufferRef sample = [self.videoOutput copyNextSampleBuffer];
+        if (!sample && self.loopPlayback) {
+            [self resetReadersWithPixelFormat:desiredFmt];
+            if (self.videoOutput) {
+                sample = [self.videoOutput copyNextSampleBuffer];
+            }
+        }
+        if (!sample) return NULL;
+
+        CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sample);
+        if (!imgBuf) {
+            CFRelease(sample);
+            return NULL;
+        }
+
+        CMSampleTimingInfo timing;
+        if (originalBuffer && CMSampleBufferGetSampleTimingInfo(originalBuffer, 0, &timing) == noErr) {
+            // Preserve exact original capture timing info (PTS, DTS, duration)
+        } else {
+            CMTime now = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
+            timing.duration = CMTimeMake(1, 30);
+            timing.presentationTimeStamp = now;
+            timing.decodeTimeStamp = kCMTimeInvalid;
+        }
+
+        CMVideoFormatDescriptionRef formatDesc = NULL;
+        OSStatus descStatus = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, imgBuf, &formatDesc);
+        if (descStatus != noErr || !formatDesc) {
+            CFRelease(sample);
+            return NULL;
+        }
+
+        CMSampleBufferRef outBuffer = NULL;
+        OSStatus sbStatus = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault,
+                                                               imgBuf,
+                                                               YES,
+                                                               NULL, NULL,
+                                                               formatDesc,
+                                                               &timing,
+                                                               &outBuffer);
+        CFRelease(formatDesc);
+        CFRelease(sample);
+
+        if (sbStatus != noErr || !outBuffer) {
+            if (outBuffer) CFRelease(outBuffer);
+            return NULL;
+        }
+        return outBuffer;
     }
-    
-    // Re-timestamp to wall clock so AVCapture consumers see continuous PTS
-    CMTime now = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
-    CMSampleBufferRef retimed = NULL;
-    CMSampleBufferRef copy = NULL;
-    
-    CMSampleBufferCreateCopy(kCFAllocatorDefault, sample, &copy);
-    if (copy) {
-        CMSampleBufferSetOutputPresentationTimeStamp(copy, now);
-        retimed = copy;
-    }
-    CFRelease(sample);
-    
-    return retimed;
 }
 
 - (CMSampleBufferRef)nextAudioFrame {
-    if (!self.audioOutput) return NULL;
-    
-    CMSampleBufferRef sample = [self.audioOutput copyNextSampleBuffer];
-    if (!sample && self.loopPlayback) {
-        // Audio reader reset handled separately if needed
-        return NULL;
+    @synchronized (self) {
+        if (!self.audioOutput) return NULL;
+        return [self.audioOutput copyNextSampleBuffer];
     }
-    return sample;
 }
 
 #pragma mark - Black Frame
@@ -168,34 +245,31 @@
                                           (__bridge CFDictionaryRef)attrs,
                                           &pixelBuffer);
     if (status != kCVReturnSuccess || !pixelBuffer) return NULL;
-    
-    // Fill with black (zero all planes)
+
     CVPixelBufferLockBaseAddress(pixelBuffer, 0);
-    
+
     void *yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
     size_t yBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
     size_t yHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
-    memset(yPlane, 16, yBytesPerRow * yHeight);  // Y=16 for black in limited range, 0 for full
-    
+    memset(yPlane, 16, yBytesPerRow * yHeight);
+
     void *uvPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
     size_t uvBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
     size_t uvHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
-    memset(uvPlane, 128, uvBytesPerRow * uvHeight);  // UV=128 for neutral chroma
-    
+    memset(uvPlane, 128, uvBytesPerRow * uvHeight);
+
     CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
-    
-    // Create CMVideoFormatDescription
+
     CMVideoFormatDescriptionRef formatDesc = NULL;
     CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, &formatDesc);
-    
-    // Create CMSampleBuffer
+
     CMSampleBufferRef sampleBuffer = NULL;
     CMSampleTimingInfo timing = {
         .duration = CMTimeMake(1, 30),
         .presentationTimeStamp = pts,
-        .decodeTimeStamp = pts,
+        .decodeTimeStamp = kCMTimeInvalid,
     };
-    
+
     CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault,
                                        pixelBuffer,
                                        YES,
@@ -203,22 +277,26 @@
                                        formatDesc,
                                        &timing,
                                        &sampleBuffer);
-    
+
     if (formatDesc) CFRelease(formatDesc);
     CVPixelBufferRelease(pixelBuffer);
-    
+
     return sampleBuffer;
 }
 
 #pragma mark - Lifecycle
 
 - (void)start {
-    self.isRunning = YES;
-    self.startTime = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
+    @synchronized (self) {
+        self.isRunning = YES;
+        self.startTime = CMTimeMakeWithSeconds(CACurrentMediaTime(), 1000000);
+    }
 }
 
 - (void)stop {
-    self.isRunning = NO;
+    @synchronized (self) {
+        self.isRunning = NO;
+    }
 }
 
 @end
