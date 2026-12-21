@@ -9,7 +9,7 @@ typedef NS_ENUM(NSInteger, VCamMode) {
     VCamModeBlack,
 };
 
-@interface MediaManager : NSObject
+@interface VCamMediaManager : NSObject
 
 @property (nonatomic, assign) VCamMode mode;
 @property (nonatomic, strong, nullable) AVAsset *currentAsset;
