@@ -4,18 +4,18 @@
 #import <string.h>
 #import <unistd.h>
 
-@interface MediaManager ()
+@interface VCamMediaManager ()
 @property (nonatomic, assign) CMTime startTime;
 @property (nonatomic, assign) int64_t frameIndex;
 @end
 
-@implementation MediaManager
+@implementation VCamMediaManager
 
 + (instancetype)sharedManager {
-    static MediaManager *instance;
+    static VCamMediaManager *instance;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[MediaManager alloc] init];
+        instance = [[VCamMediaManager alloc] init];
     });
     return instance;
 }
