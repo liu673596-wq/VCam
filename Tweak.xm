@@ -198,7 +198,7 @@ static void syncVCamStateFromConfig(BOOL force) {
         NSString *readablePath = vcam_resolveReadableVideoPath(cfgVideoPath);
         if (readablePath) {
             g_activeVideoPath = readablePath;
-            MediaManager *mgr = [MediaManager sharedManager];
+            VCamMediaManager *mgr = [VCamMediaManager sharedManager];
             if (![mgr hasLoadedMedia] || ![mgr.currentPath isEqualToString:readablePath] ||
                 (updatedAt > 0 && updatedAt != g_loadedVideoUpdatedAt)) {
                 g_loadedVideoUpdatedAt = updatedAt;
@@ -212,7 +212,7 @@ static void syncVCamStateFromConfig(BOOL force) {
             vcam_log(@"enabled=1 but no readable video found (preferred=%@)", cfgVideoPath);
         }
     } else {
-        [[MediaManager sharedManager] stop];
+        [[VCamMediaManager sharedManager] stop];
     }
 
     if (prevEnabled != g_vcamEnabled ||
@@ -376,83 +376,107 @@ static UIWindowScene *findActiveWindowScene(void) {
     return fallback;
 }
 
+static BOOL vcam_isGUIApplicationProcess(void) {
+    NSString *bundleID = vcam_bundleID();
+    if ([bundleID isEqualToString:@"com.apple.springboard"]) {
+        return YES;
+    }
+    NSString *pkgType = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundlePackageType"];
+    if (![pkgType isEqualToString:@"APPL"]) {
+        return NO;
+    }
+    return YES;
+}
+
 static void setupFloatButton() {
+    if (!vcam_isGUIApplicationProcess()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        syncVCamStateFromConfig(YES);
+        @try {
+            UIApplication *app = [UIApplication sharedApplication];
+            if (!app) return;
 
-        UIWindowScene *activeScene = findActiveWindowScene();
-        CGRect bounds = [UIScreen mainScreen].bounds;
-        if (@available(iOS 13.0, *)) {
-            if (activeScene) {
-                bounds = activeScene.coordinateSpace.bounds;
+            syncVCamStateFromConfig(YES);
+
+            UIWindowScene *activeScene = findActiveWindowScene();
+            if (!activeScene && app.windows.count == 0) {
+                return;
             }
-        }
 
-        if (g_overlayWindow && g_floatButton) {
+            CGRect bounds = [UIScreen mainScreen].bounds;
             if (@available(iOS 13.0, *)) {
-                if (activeScene && g_overlayWindow.windowScene != activeScene) {
-                    g_overlayWindow.windowScene = activeScene;
+                if (activeScene) {
+                    bounds = activeScene.coordinateSpace.bounds;
                 }
             }
-            if (g_overlayWindow.hidden) {
-                g_overlayWindow.hidden = NO;
-            }
-            g_overlayWindow.frame = bounds;
-            updateFloatButtonAppearance();
-            return;
-        }
 
-        CGFloat btnSize = 50;
-        g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
-        g_floatButton.frame = CGRectMake(bounds.size.width - btnSize - 15, 100, btnSize, btnSize);
-        g_floatButton.layer.cornerRadius = btnSize / 2.0;
-        g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
-        g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
-        g_floatButton.layer.shadowOpacity = 0.3;
-        g_floatButton.layer.shadowRadius = 4;
-        g_floatButton.backgroundColor = g_vcamEnabled
-            ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
-            : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
-
-        [g_floatButton setTitle:@"📷" forState:UIControlStateNormal];
-        g_floatButton.titleLabel.font = [UIFont systemFontOfSize:24];
-
-        class_addMethod([g_floatButton class], @selector(handlePan:),
-                        (IMP)handlePanGesture, "v@:@");
-        class_addMethod([g_floatButton class], @selector(handleTap:),
-                        (IMP)handleTapGesture, "v@:@");
-
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
-            initWithTarget:g_floatButton action:@selector(handlePan:)];
-        [g_floatButton addGestureRecognizer:pan];
-
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-            initWithTarget:g_floatButton action:@selector(handleTap:)];
-        [g_floatButton addGestureRecognizer:tap];
-
-        if (@available(iOS 13.0, *)) {
-            if (activeScene) {
-                g_overlayWindow = [[VCamOverlayWindow alloc] initWithWindowScene:activeScene];
+            if (g_overlayWindow && g_floatButton) {
+                if (@available(iOS 13.0, *)) {
+                    if (activeScene && g_overlayWindow.windowScene != activeScene) {
+                        g_overlayWindow.windowScene = activeScene;
+                    }
+                }
+                if (g_overlayWindow.hidden) {
+                    g_overlayWindow.hidden = NO;
+                }
                 g_overlayWindow.frame = bounds;
+                updateFloatButtonAppearance();
+                return;
+            }
+
+            CGFloat btnSize = 50;
+            g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
+            g_floatButton.frame = CGRectMake(bounds.size.width - btnSize - 15, 100, btnSize, btnSize);
+            g_floatButton.layer.cornerRadius = btnSize / 2.0;
+            g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
+            g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
+            g_floatButton.layer.shadowOpacity = 0.3;
+            g_floatButton.layer.shadowRadius = 4;
+            g_floatButton.backgroundColor = g_vcamEnabled
+                ? [UIColor colorWithRed:0.2 green:0.8 blue:0.4 alpha:0.9]
+                : [UIColor colorWithRed:0.4 green:0.4 blue:0.4 alpha:0.9];
+
+            [g_floatButton setTitle:@"📷" forState:UIControlStateNormal];
+            g_floatButton.titleLabel.font = [UIFont systemFontOfSize:24];
+
+            class_addMethod([g_floatButton class], @selector(handlePan:),
+                            (IMP)handlePanGesture, "v@:@");
+            class_addMethod([g_floatButton class], @selector(handleTap:),
+                            (IMP)handleTapGesture, "v@:@");
+
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                initWithTarget:g_floatButton action:@selector(handlePan:)];
+            [g_floatButton addGestureRecognizer:pan];
+
+            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+                initWithTarget:g_floatButton action:@selector(handleTap:)];
+            [g_floatButton addGestureRecognizer:tap];
+
+            if (@available(iOS 13.0, *)) {
+                if (activeScene) {
+                    g_overlayWindow = [[VCamOverlayWindow alloc] initWithWindowScene:activeScene];
+                    g_overlayWindow.frame = bounds;
+                } else {
+                    g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:bounds];
+                }
             } else {
                 g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:bounds];
             }
-        } else {
-            g_overlayWindow = [[VCamOverlayWindow alloc] initWithFrame:bounds];
+
+            g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+            g_overlayWindow.backgroundColor = [UIColor clearColor];
+            g_overlayWindow.userInteractionEnabled = YES;
+
+            UIViewController *rootVC = [[UIViewController alloc] init];
+            VCamPassThroughView *rootView = [[VCamPassThroughView alloc] initWithFrame:bounds];
+            rootView.backgroundColor = [UIColor clearColor];
+            rootView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            rootVC.view = rootView;
+            [rootVC.view addSubview:g_floatButton];
+            g_overlayWindow.rootViewController = rootVC;
+            g_overlayWindow.hidden = NO;
+        } @catch (NSException *ex) {
+            NSLog(@"[VCam-Inject][%@] setupFloatButton exception: %@", vcam_bundleID(), ex);
         }
-
-        g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
-        g_overlayWindow.backgroundColor = [UIColor clearColor];
-        g_overlayWindow.userInteractionEnabled = YES;
-
-        UIViewController *rootVC = [[UIViewController alloc] init];
-        VCamPassThroughView *rootView = [[VCamPassThroughView alloc] initWithFrame:bounds];
-        rootView.backgroundColor = [UIColor clearColor];
-        rootView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        rootVC.view = rootView;
-        [rootVC.view addSubview:g_floatButton];
-        g_overlayWindow.rootViewController = rootVC;
-        g_overlayWindow.hidden = NO;
     });
 }
 
@@ -560,8 +584,8 @@ static UIViewController *findTopViewController(void) {
     }
 
     g_activeVideoPath = chosenPath;
-    [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:chosenPath]];
-    [[MediaManager sharedManager] start];
+    [[VCamMediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:chosenPath]];
+    [[VCamMediaManager sharedManager] start];
     saveVCamConfig(YES, chosenPath);
 }
 
@@ -604,10 +628,10 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
         NSString *targetPath = g_activeVideoPath ?: vcam_resolveReadableVideoPath(kVCamVideoPath);
         if (newState && targetPath) {
             g_activeVideoPath = targetPath;
-            [[MediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:targetPath]];
-            [[MediaManager sharedManager] start];
+            [[VCamMediaManager sharedManager] loadMediaFromURL:[NSURL fileURLWithPath:targetPath]];
+            [[VCamMediaManager sharedManager] start];
         } else if (!newState) {
-            [[MediaManager sharedManager] stop];
+            [[VCamMediaManager sharedManager] stop];
         }
         saveVCamConfig(newState, targetPath ?: kVCamVideoPath);
     }]];
@@ -651,7 +675,7 @@ static void vcam_didOutputSampleBuffer(id self,
 
     BOOL replaced = NO;
     if (g_vcamEnabled) {
-        MediaManager *mgr = [MediaManager sharedManager];
+        VCamMediaManager *mgr = [VCamMediaManager sharedManager];
         NSString *videoPath = g_activeVideoPath ?: vcam_resolveReadableVideoPath(kVCamVideoPath);
         if (![mgr hasLoadedMedia] && videoPath) {
             g_activeVideoPath = videoPath;
@@ -775,32 +799,34 @@ static void vcam_hookSampleBufferDelegate(id delegate) {
             %init(VCamHooks);
         }
 
-        if (@available(iOS 13.0, *)) {
-            [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+        if (vcam_isGUIApplicationProcess()) {
+            if (@available(iOS 13.0, *)) {
+                [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+                                                                  object:nil
+                                                                   queue:[NSOperationQueue mainQueue]
+                                                              usingBlock:^(NSNotification *note) {
+                    setupFloatButton();
+                    updateAllPreviewLayers();
+                }];
+            }
+
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                               object:nil
                                                                queue:[NSOperationQueue mainQueue]
                                                           usingBlock:^(NSNotification *note) {
                 setupFloatButton();
                 updateAllPreviewLayers();
             }];
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    setupFloatButton();
+                });
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    setupFloatButton();
+                });
         }
-
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification *note) {
-            setupFloatButton();
-            updateAllPreviewLayers();
-        }];
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-                setupFloatButton();
-            });
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-                setupFloatButton();
-            });
     }
 }
